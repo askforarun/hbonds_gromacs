@@ -14,10 +14,9 @@ and continuous conventions:
   remained bonded at every frame from the time origin up to that lag
   (continuity resets independently at each time origin).
 
-Extracted, without modification to the underlying algorithm, from a larger
-hydrogel-network hydrogen-bond dynamics analysis pipeline. Has no
-dependencies beyond the Python standard library and NumPy, so it can be
-dropped into any project that runs `gmx hbond -pf` and wants existence ACFs.
+Has no dependencies beyond the Python standard library and NumPy, so it can
+be dropped into any project that runs `gmx hbond -pf` and wants existence
+ACFs.
 
 Typical workflow
 -----------------
@@ -33,16 +32,12 @@ Typical workflow
            --hbond-index hbond_frames.ndx \\
            --dt-ps 0.008 \\
            --bond-type intermittent \\
-           --sample-time-ps 50 \\
-           --nruns 101 \\
-           --nsamples 250 \\
+           --total-lag-window-ps 50 \\
            --output hbond_acf_intermittent.txt
 
-   Add `--gro topol.gro --population intra` (or `inter`) to restrict the
-   ACF to intramolecular-only or intermolecular-only hydrogen bonds
-   (classified by whether the donor and acceptor atoms belong to the same
-   residue in the supplied `.gro` file); omit `--population` (or pass
-   `total`, the default) to use the full triplet pool.
+   Sampling is specified directly in ps with `--origin-spacing-ps` and
+   `--lag-spacing-ps`. If either is omitted, it defaults to `--dt-ps`,
+   meaning every valid origin and every lag frame are used.
 
 Output format
 -------------
@@ -58,22 +53,25 @@ from pathlib import Path
 
 import numpy as np
 
-FRAME_SECTION_PATTERN = re.compile(r"^hbonds_(?P<group>.+)_frame_(?P<frame>\d+)$")
+FRAME_SECTION_PATTERN = re.compile(r"^hbonds_.+_frame_(?P<frame>\d+)$")
 
 
 def parse_hbond_frames(index_file: str | Path) -> list[tuple[str, list[tuple[int, int, int]]]]:
     """Return frame-labeled hydrogen-bond triplets from a frame-resolved hbond index.
 
-    Parses the sections written by `gmx hbond -pf`, each named
-    `hbonds_<group>_frame_<n>` and containing a flat list of integers that
-    are grouped in triplets of (donor, hydrogen, acceptor) atom indices.
+    Parses the sections written by `gmx hbond -pf`, each ending in
+    ``_frame_<n>`` and containing a flat list of integers that are grouped
+    in triplets of (donor, hydrogen, acceptor) atom indices.
+    Sections are ordered by their numeric frame suffix, and duplicate frame
+    numbers are rejected as malformed input.
     """
-    frames: list[tuple[str, list[tuple[int, int, int]]]] = []
+    frames: list[tuple[int, str, list[tuple[int, int, int]]]] = []
     current_label: str | None = None
     current_tokens: list[int] = []
+    current_frame: int | None = None
 
     def flush_current() -> None:
-        nonlocal current_label, current_tokens
+        nonlocal current_label, current_tokens, current_frame
         if current_label is None:
             return
         if len(current_tokens) % 3 != 0:
@@ -84,9 +82,10 @@ def parse_hbond_frames(index_file: str | Path) -> list[tuple[str, list[tuple[int
             (current_tokens[i], current_tokens[i + 1], current_tokens[i + 2])
             for i in range(0, len(current_tokens), 3)
         ]
-        frames.append((current_label, triplets))
+        frames.append((current_frame, current_label, triplets))
         current_label = None
         current_tokens = []
+        current_frame = None
 
     for raw_line in Path(index_file).read_text().splitlines():
         line = raw_line.strip()
@@ -95,8 +94,10 @@ def parse_hbond_frames(index_file: str | Path) -> list[tuple[str, list[tuple[int
         if line.startswith("[") and line.endswith("]"):
             flush_current()
             section_name = line[1:-1].strip()
-            if FRAME_SECTION_PATTERN.match(section_name):
+            match = FRAME_SECTION_PATTERN.match(section_name)
+            if match:
                 current_label = section_name
+                current_frame = int(match.group("frame"))
             continue
         if current_label is not None:
             current_tokens.extend(int(token) for token in line.split())
@@ -107,7 +108,23 @@ def parse_hbond_frames(index_file: str | Path) -> list[tuple[str, list[tuple[int
             f"No frame-resolved hydrogen-bond sections found in '{index_file}'. "
             "Did you run gmx hbond with -pf?"
         )
-    return frames
+
+    frames.sort(key=lambda item: item[0])
+    frame_numbers = [frame_number for frame_number, _label, _triplets in frames]
+    if len(frame_numbers) != len(set(frame_numbers)):
+        seen: set[int] = set()
+        duplicates: set[int] = set()
+        for frame_number in frame_numbers:
+            if frame_number in seen:
+                duplicates.add(frame_number)
+            else:
+                seen.add(frame_number)
+        duplicate_text = ", ".join(str(frame_number) for frame_number in duplicates)
+        raise ValueError(
+            f"Duplicate frame numbers found in '{index_file}': {duplicate_text}."
+        )
+
+    return [(label, triplets) for _frame_number, label, triplets in frames]
 
 
 def union_hbond_triplets(
@@ -127,71 +144,52 @@ def union_hbond_triplets(
     return sorted(seen)
 
 
-def load_atom_to_residue_map(gro_file: str | Path) -> dict[int, tuple[int, str]]:
-    """Return a mapping from atom index to ``(resnr, resname)`` from a GRO file."""
-    lines = Path(gro_file).read_text().splitlines()
-    if len(lines) < 3:
-        raise ValueError(f"GRO file '{gro_file}' is too short to parse.")
-
-    try:
-        n_atoms = int(lines[1].strip())
-    except ValueError as exc:
-        raise ValueError(f"Invalid GRO atom count line in '{gro_file}'.") from exc
-
-    atom_lines = lines[2 : 2 + n_atoms]
-    if len(atom_lines) != n_atoms:
-        raise ValueError(
-            f"GRO file '{gro_file}' ended before all {n_atoms} atom lines were read."
-        )
-
-    mapping: dict[int, tuple[int, str]] = {}
-    for line in atom_lines:
-        if len(line) < 20:
-            raise ValueError(f"Malformed GRO atom line: {line!r}")
-        try:
-            resnr = int(line[0:5])
-            atomnr = int(line[15:20])
-        except ValueError as exc:
-            raise ValueError(
-                f"Failed to parse residue/atom index from GRO line: {line!r}"
-            ) from exc
-        resname = line[5:10].strip()
-        mapping[atomnr] = (resnr, resname)
-    return mapping
-
-
-def split_hbond_triplets_by_locality(
-    triplets: list[tuple[int, int, int]],
-    atom_to_residue: dict[int, tuple[int, str]],
+def _select_time_origins(
+    eligible_origins: np.ndarray,
     *,
-    residue_name: str = "PVA",
-) -> tuple[list[tuple[int, int, int]], list[tuple[int, int, int]]]:
-    """Split a donor-hydrogen-acceptor triplet pool into intramolecular/intermolecular subsets.
+    dt_ps: float,
+    origin_spacing_ps: float,
+) -> np.ndarray:
+    """Return frame indices to use as time origins.
 
-    A triplet is intramolecular if its donor and acceptor belong to the same
-    residue, and intermolecular otherwise. Triplets whose donor or acceptor
-    is not a residue named ``residue_name`` are dropped.
+    ``origin_spacing_ps`` is rounded to the nearest whole frame and clamped to
+    a minimum of one frame. The final eligible origin is appended if needed so
+    the full valid-origin range is covered.
     """
-    intra_triplets: list[tuple[int, int, int]] = []
-    inter_triplets: list[tuple[int, int, int]] = []
-    for donor, hydrogen, acceptor in triplets:
-        donor_residue = atom_to_residue.get(donor)
-        acceptor_residue = atom_to_residue.get(acceptor)
-        if donor_residue is None or acceptor_residue is None:
-            raise ValueError(
-                "Atom indices in an H-bond triplet are missing from the GRO mapping: "
-                f"donor={donor}, hydrogen={hydrogen}, acceptor={acceptor}."
-            )
-        donor_resnr, donor_resname = donor_residue
-        acceptor_resnr, acceptor_resname = acceptor_residue
-        if donor_resname != residue_name or acceptor_resname != residue_name:
-            continue
-        same_residue = donor_resnr == acceptor_resnr and donor_resname == acceptor_resname
-        if same_residue:
-            intra_triplets.append((donor, hydrogen, acceptor))
-        else:
-            inter_triplets.append((donor, hydrogen, acceptor))
-    return intra_triplets, inter_triplets
+    if origin_spacing_ps <= 0:
+        raise ValueError(
+            f"origin_spacing_ps must be positive, got {origin_spacing_ps!r}."
+        )
+    spacing_frames = max(1, int(round(origin_spacing_ps / dt_ps)))
+    starts = eligible_origins[::spacing_frames]
+    if starts.size == 0:
+        starts = np.array([int(eligible_origins[0])], dtype=int)
+    elif starts[-1] != eligible_origins[-1]:
+        starts = np.concatenate([starts, eligible_origins[-1:]])
+    return starts
+
+
+def _select_lag_steps(
+    req_frames: int,
+    *,
+    dt_ps: float,
+    lag_spacing_ps: float,
+) -> np.ndarray:
+    """Return lag steps in frames to sample within each run.
+
+    ``lag_spacing_ps`` is rounded to the nearest whole frame and clamped to a
+    minimum of one frame. The final in-window frame is appended if needed so
+    the requested lag window is covered to its endpoint.
+    """
+    if lag_spacing_ps <= 0:
+        raise ValueError(f"lag_spacing_ps must be positive, got {lag_spacing_ps!r}.")
+    spacing_frames = max(1, int(round(lag_spacing_ps / dt_ps)))
+    lag_steps = np.arange(0, req_frames, spacing_frames, dtype=int)
+    if lag_steps.size == 0:
+        lag_steps = np.array([0], dtype=int)
+    elif lag_steps[-1] != req_frames - 1:
+        lag_steps = np.concatenate([lag_steps, np.array([req_frames - 1], dtype=int)])
+    return lag_steps
 
 
 def compute_hbond_acf_from_frames(
@@ -200,8 +198,8 @@ def compute_hbond_acf_from_frames(
     triplets: list[tuple[int, int, int]],
     dt_ps: float,
     sample_time_ps: float,
-    nruns: int,
-    nsamples: int,
+    origin_spacing_ps: float | None = None,
+    lag_spacing_ps: float | None = None,
     bond_type: str = "intermittent",
 ) -> dict[str, np.ndarray]:
     """Compute the H-bond existence ACF directly from gmx hbond -pf's frame-resolved record.
@@ -220,11 +218,16 @@ def compute_hbond_acf_from_frames(
     origin up to that lag).
 
     ``req_frames = round(sample_time_ps / dt_ps)`` sets the maximum lag window
-    in frames. Time origins are then chosen only from frames that have the full
-    ``req_frames`` of remaining trajectory available, so every sampled lag is
-    averaged over the same set of restart times. ``nruns`` origins are spaced
-    across this eligible-origin range, and ``skip = max(1, req_frames //
-    nsamples)`` frames sets the spacing between sampled lags within each run.
+    in frames. Following the fixed-origin-range estimator described in the
+    GROMACS manual, this implementation requires ``req_frames <= N/2`` so all
+    reported lag points are averaged over the same origin range with equal
+    statistical weight.
+
+    Time origins are sampled approximately every ``origin_spacing_ps`` ps and
+    lag points are sampled approximately every ``lag_spacing_ps`` ps. Both are
+    rounded to the nearest whole frame, with a minimum of one frame. If either
+    is omitted, it defaults to ``dt_ps`` so the exact GROMACS-style estimator
+    is used by default.
 
     Returns a dict with keys ``time_ps`` and ``acf`` (both 1-D arrays).
     """
@@ -238,10 +241,16 @@ def compute_hbond_acf_from_frames(
         raise ValueError(f"dt_ps must be positive, got {dt_ps!r}.")
     if sample_time_ps <= 0:
         raise ValueError(f"sample_time_ps must be positive, got {sample_time_ps!r}.")
-    if nruns < 1:
-        raise ValueError(f"nruns must be at least 1, got {nruns!r}.")
-    if nsamples < 1:
-        raise ValueError(f"nsamples must be at least 1, got {nsamples!r}.")
+    if origin_spacing_ps is None:
+        origin_spacing_ps = dt_ps
+    if origin_spacing_ps <= 0:
+        raise ValueError(
+            f"origin_spacing_ps must be positive, got {origin_spacing_ps!r}."
+        )
+    if lag_spacing_ps is None:
+        lag_spacing_ps = dt_ps
+    if lag_spacing_ps <= 0:
+        raise ValueError(f"lag_spacing_ps must be positive, got {lag_spacing_ps!r}.")
 
     # A sample_time_ps shorter than half a frame rounds req_frames to zero,
     # which would otherwise index past the end of the window further down.
@@ -264,8 +273,16 @@ def compute_hbond_acf_from_frames(
                 bonded[frame_index, column] = True
 
     req_frames = int(round(sample_time_ps / dt_ps))
-    if req_frames > n_frames:
-        req_frames = n_frames
+    if 2 * req_frames > n_frames:
+        total_trajectory_ps = n_frames * dt_ps
+        max_equal_accuracy_ps = (n_frames // 2) * dt_ps
+        raise ValueError(
+            "The fixed-origin-range GROMACS estimator requires the total lag "
+            "window to be no more than half the trajectory length. "
+            f"Got sample_time_ps={sample_time_ps} ps for an approximately "
+            f"{total_trajectory_ps:.8g} ps trajectory; use at most "
+            f"{max_equal_accuracy_ps:.8g} ps."
+        )
     max_start = n_frames - req_frames
     if max_start < 0:
         max_start = 0
@@ -274,25 +291,12 @@ def compute_hbond_acf_from_frames(
     if eligible_origins.size == 0:
         eligible_origins = np.array([0], dtype=int)
 
-    numruns = min(nruns, int(eligible_origins.size))
-    if numruns <= 0:
-        raise ValueError("No valid time origins are available for the requested H-bond ACF.")
-
-    if numruns == 1:
-        starts = np.array([0], dtype=int)
-    else:
-        origin_indices = np.linspace(0, eligible_origins.size - 1, numruns)
-        starts = eligible_origins[np.rint(origin_indices).astype(int)]
-        starts = np.unique(starts)
-        if starts.size == 0:
-            starts = np.array([0], dtype=int)
+    starts = _select_time_origins(
+        eligible_origins, dt_ps=dt_ps, origin_spacing_ps=origin_spacing_ps
+    )
     stops = starts + req_frames
 
-    skip = req_frames // nsamples
-    if skip == 0:
-        skip = 1
-
-    lag_steps = np.arange(0, req_frames, skip, dtype=int)
+    lag_steps = _select_lag_steps(req_frames, dt_ps=dt_ps, lag_spacing_ps=lag_spacing_ps)
     sums = np.zeros(len(lag_steps), dtype=float)
     counts = np.zeros(len(lag_steps), dtype=float)
 
@@ -351,14 +355,6 @@ def _positive_float(value: str) -> float:
     return parsed
 
 
-def _positive_int(value: str) -> int:
-    """argparse type for a strictly positive int."""
-    parsed = int(value)
-    if parsed < 1:
-        raise argparse.ArgumentTypeError(f"must be at least 1, got {value!r}")
-    return parsed
-
-
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -384,37 +380,31 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Luzar-Chandler H-bond lifetime convention.",
     )
     parser.add_argument(
-        "--gro",
-        default=None,
-        help="GRO topology file (required only for --population intra/inter).",
+        "--total-lag-window-ps",
+        dest="sample_time_ps",
+        type=_positive_float,
+        required=True,
+        help="Total lag window (ps).",
     )
     parser.add_argument(
-        "--population",
-        choices=["total", "intra", "inter"],
-        default="total",
+        "--origin-spacing-ps",
+        dest="origin_spacing_ps",
+        type=_positive_float,
+        default=None,
         help=(
-            "Hydrogen-bond population to compute the ACF over: the full triplet "
-            "pool ('total', default), intramolecular-only ('intra'), or "
-            "intermolecular-only ('inter'). 'intra'/'inter' require --gro."
+            "Time-origin spacing in ps. Defaults to --dt-ps if omitted, which "
+            "uses every valid origin."
         ),
     )
     parser.add_argument(
-        "--residue-name",
-        default="PVA",
-        help="Residue name used for intra/inter classification (default: PVA).",
-    )
-    parser.add_argument(
-        "--sample-time-ps",
+        "--lag-spacing-ps",
+        dest="lag_spacing_ps",
         type=_positive_float,
-        required=True,
-        help="Maximum ACF lag time in ps.",
-    )
-    parser.add_argument("--nruns", type=_positive_int, required=True, help="Number of time origins to average over.")
-    parser.add_argument(
-        "--nsamples",
-        type=_positive_int,
-        required=True,
-        help="Number of lag points sampled within each run's sample_time window.",
+        default=None,
+        help=(
+            "Lag spacing in ps. Defaults to --dt-ps if omitted, which uses "
+            "every lag frame."
+        ),
     )
     parser.add_argument("--output", required=True, help="Output text file for the raw ACF.")
     return parser
@@ -424,15 +414,12 @@ def main() -> None:
     parser = _build_parser()
     args = parser.parse_args()
 
-    if args.population != "total" and args.gro is None:
-        parser.error("--gro is required when --population is 'intra' or 'inter'.")
-
     # Caught here rather than by an argparse type, which sees only one
     # argument at a time and so cannot compare the two.
     if int(round(args.sample_time_ps / args.dt_ps)) < 1:
         parser.error(
-            f"--sample-time-ps ({args.sample_time_ps} ps) is shorter than one "
-            f"frame at --dt-ps {args.dt_ps} ps, so no lag window can be "
+            f"--total-lag-window-ps ({args.sample_time_ps} ps) is shorter than "
+            f"one frame at --dt-ps {args.dt_ps} ps, so no lag window can be "
             f"sampled. Use at least {args.dt_ps} ps."
         )
 
@@ -440,25 +427,13 @@ def main() -> None:
         frames = parse_hbond_frames(args.hbond_index)
         triplets = union_hbond_triplets(frames)
 
-        if args.population != "total":
-            atom_to_residue = load_atom_to_residue_map(args.gro)
-            intra_triplets, inter_triplets = split_hbond_triplets_by_locality(
-                triplets, atom_to_residue, residue_name=args.residue_name
-            )
-            triplets = intra_triplets if args.population == "intra" else inter_triplets
-            if not triplets:
-                parser.error(
-                    f"No {args.population}molecular hydrogen bonds found for residue "
-                    f"'{args.residue_name}'. Check --residue-name against the GRO file."
-                )
-
         result = compute_hbond_acf_from_frames(
             frames,
             triplets=triplets,
             dt_ps=args.dt_ps,
             sample_time_ps=args.sample_time_ps,
-            nruns=args.nruns,
-            nsamples=args.nsamples,
+            origin_spacing_ps=args.origin_spacing_ps,
+            lag_spacing_ps=args.lag_spacing_ps,
             bond_type=args.bond_type,
         )
     except (OSError, ValueError) as exc:
@@ -468,7 +443,7 @@ def main() -> None:
         args.output,
         result["time_ps"],
         result["acf"],
-        title=f"{args.population} hydrogen-bond {args.bond_type} existence ACF",
+        title=f"hydrogen-bond {args.bond_type} existence ACF",
     )
 
 

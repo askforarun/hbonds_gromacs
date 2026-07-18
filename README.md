@@ -14,11 +14,6 @@ Implements the Luzar-Chandler intermittent and continuous conventions:
   has remained bonded at every frame from the time origin up to that lag
   (continuity resets independently at each time origin).
 
-Extracted, without modification to the underlying algorithm, from a larger
-hydrogel-network hydrogen-bond dynamics analysis pipeline. Verified to
-produce byte-identical output to the original project code on a real
-12,501-frame test dataset.
-
 ## Dependencies
 
 Standard library plus NumPy. No GROMACS Python bindings, no MDAnalysis, no
@@ -44,18 +39,17 @@ pip install -r requirements.txt
        --hbond-index hbond_frames.ndx \
        --dt-ps 0.008 \
        --bond-type intermittent \
-       --sample-time-ps 50 \
-       --nruns 101 \
-       --nsamples 250 \
+       --total-lag-window-ps 50 \
        --output hbond_acf_intermittent.txt
    ```
 
-   Add `--gro topol.gro --population intra` (or `inter`) to restrict the ACF
-   to intramolecular-only or intermolecular-only hydrogen bonds (classified
-   by whether the donor and acceptor atoms belong to the same residue in the
-   supplied `.gro` file, using `--residue-name` to select which residue,
-   default `PVA`). Omit `--population` (or pass `total`, the default) to use
-   the full triplet pool.
+   The sampling controls are specified directly in ps:
+
+   - `--origin-spacing-ps` for time-origin spacing
+   - `--lag-spacing-ps` for lag spacing
+
+   If either is omitted, it defaults to `--dt-ps`, so every valid origin and
+   every lag frame are used.
 
 ### Arguments
 
@@ -64,13 +58,26 @@ pip install -r requirements.txt
 | `--hbond-index` | yes | Frame-resolved `hbond.ndx` file from `gmx hbond -pf` |
 | `--dt-ps` | yes | Frame spacing in ps between consecutive `gmx hbond -pf` frames |
 | `--bond-type` | yes | `intermittent` or `continuous` |
-| `--sample-time-ps` | yes | Maximum ACF lag time in ps |
-| `--nruns` | yes | Number of time origins to average over |
-| `--nsamples` | yes | Number of lag points sampled within each run's window |
+| `--total-lag-window-ps` | yes | Total lag window (ps) |
+| `--origin-spacing-ps` | no (default `dt_ps`) | Time-origin spacing (ps) |
+| `--lag-spacing-ps` | no (default `dt_ps`) | Lag spacing (ps) |
 | `--output` | yes | Output text file for the raw ACF |
-| `--gro` | only for `--population intra`/`inter` | GRO topology file, for donor/acceptor residue classification |
-| `--population` | no (default `total`) | `total`, `intra`, or `inter` |
-| `--residue-name` | no (default `PVA`) | Residue name used for intra/inter classification |
+
+### Sampling controls
+
+- `--total-lag-window-ps` is the total lag window in ps.
+- `--origin-spacing-ps` samples time origins every approximately this many ps across the
+  valid-origin range. If omitted, it defaults to `dt_ps`.
+- `--lag-spacing-ps` outputs the ACF every approximately this many ps within the lag
+  window. If omitted, it defaults to `dt_ps`.
+
+The spacing-based controls are rounded to the nearest whole frame, with a
+minimum of one frame.
+
+By default, the script follows the fixed-origin-range estimator described in
+the GROMACS correlation-function reference: every valid time origin and every
+lag frame are used, and the total lag window must be no more than half the
+trajectory length.
 
 ## Example
 
@@ -85,26 +92,42 @@ python hbond_acf.py \
     --hbond-index example_hbond_frames.ndx \
     --dt-ps 0.008 \
     --bond-type intermittent \
-    --sample-time-ps 0.2 \
-    --nruns 10 \
-    --nsamples 20 \
+    --total-lag-window-ps 0.2 \
     --output example_output_intermittent.txt
 ```
 
-(`--sample-time-ps`, `--nruns`, and `--nsamples` are scaled down from typical
-production values, such as `--sample-time-ps 50 --nruns 101 --nsamples 250`,
-to fit the short 50-frame example. `--sample-time-ps 0.2` is deliberately
-chosen so that `req_frames = round(0.2 / 0.008) = 25` is well under the
-50-frame file length, leaving 26 eligible time origins so the requested
-`--nruns 10` is honored in full and the multi-origin averaging path is
-actually exercised. A value like `0.4` would make `req_frames` equal the
-full frame count, leaving only one eligible origin and silently reducing
-`--nruns` to 1 regardless of what was requested — correct, but a much
-weaker check of the tool.)
+(`--total-lag-window-ps` is scaled down from typical production values to fit the
+short 50-frame example. `--origin-spacing-ps` and `--lag-spacing-ps` are both omitted here, so
+they default to `--dt-ps = 0.008 ps`, using every valid origin and every lag
+frame.
+`--total-lag-window-ps 0.2` is deliberately chosen so that
+`req_frames = round(0.2 / 0.008) = 25`, which is exactly half of the
+50-frame example trajectory. That satisfies the equal-accuracy GROMACS
+estimator and leaves 26 valid time origins. A value like `0.208` would exceed
+half the trajectory and is rejected.)
 
-No `.gro` file ships with the repository, so the `--population intra`/`inter`
-classification path has no runnable *example*; it is covered by the test
-suite instead, using a small synthetic GRO fixture.
+### Choosing the total lag window, origins, and lag spacing
+
+If you have a `100 ps` trajectory and want lags out to `50 ps`:
+
+- set `--total-lag-window-ps 50`
+- choose a trajectory at least `100 ps` long, because the equal-accuracy
+  estimator requires the lag window to be at most half the trajectory
+- only the first `50 ps` can serve as time origins, because each origin needs
+  `50 ps` of future trajectory behind it
+- the full `100 ps` trajectory is still used overall, because those valid
+  origin windows extend into the second half of the run
+
+In that situation:
+
+- omit `--origin-spacing-ps` to use every valid origin if your frame spacing is `0.008 ps`
+- use a larger `--origin-spacing-ps` such as `0.1` or `0.2` if you want fewer origins and
+  faster execution
+- omit `--lag-spacing-ps` to write every frame on the lag axis
+- use `--lag-spacing-ps` to request a coarser lag spacing directly in ps
+
+For example, with `--total-lag-window-ps 50` and `--lag-spacing-ps 0.2`, the ACF
+is written roughly every `0.2 ps` from `0` to just under `50 ps`.
 
 ## Tests
 
@@ -113,22 +136,26 @@ python test_hbond_acf.py     # no dependencies beyond NumPy
 pytest                       # if pytest is installed
 ```
 
-Thirteen tests covering:
+Twenty-two tests covering:
 
 - **Regression**: the shipped `example_output_intermittent.txt` is
   reproduced byte for byte, so any unintended change to the numerics fails
   the suite.
-- **Example integrity**: `--sample-time-ps 0.2` still leaves enough eligible
-  time origins to honor `--nruns 10` in full, guarding against a regression
-  to a single-origin example.
+- **Example integrity**: `--total-lag-window-ps 0.2` is exactly half of the
+  50-frame example trajectory, so the documented example exercises the
+  equal-accuracy estimator with multiple time origins.
+- **Sampling controls**: the ps-based spacing arguments are covered, including
+  their defaults, endpoint handling for the last eligible origin and last lag,
+  the half-trajectory lag-window restriction, and rejection of removed
+  legacy flags.
 - **Physics invariants**: the continuous ACF never exceeds the intermittent
   one, both start at 1.0, and continuous presence is monotonically
   non-increasing.
-- **Hand-checked numerics**: a three-frame, two-triplet toy trajectory whose
+- **Hand-checked numerics**: a six-frame, two-triplet toy trajectory whose
   ACF is derived by hand in the test docstring.
-- **Parsing, GRO, and classification**: including the intra/inter split and
-  the residue-name filter, plus the error paths for ragged sections, index
-  files with no `-pf` output, and unknown atom indices.
+- **Parsing and error handling**: including ragged sections, index files with
+  no `-pf` output, duplicate frame numbers, frame-order normalization, and
+  invalid windowing choices.
 
 ## Output format
 
@@ -136,7 +163,7 @@ A plain two-column text file: lag time in ps, ACF value, one row per sampled
 lag.
 
 ```
-# <population> hydrogen-bond <bond_type> existence ACF
+# hydrogen-bond <bond_type> existence ACF
 # lag_time_ps acf
 0.00000000e+00 1.00000000e+00
 2.00000000e-02 9.87654321e-01
@@ -148,11 +175,16 @@ lag.
 - The candidate triplet pool tracked by the ACF is the union of every
   donor-hydrogen-acceptor triplet observed as bonded in at least one frame
   of the window (see `union_hbond_triplets`), not the full set of possible
-  donor-acceptor pairs — this matches the population that `gmx hbond -pf`
-  actually reports on.
-- Time origins are spaced evenly across the range of frames that have a
-  full `sample_time_ps` window of trajectory remaining, so every sampled
-  lag time is averaged over the same set of origins.
+  donor-acceptor pairs — this matches what `gmx hbond -pf` actually reports.
+- The implementation follows the fixed-origin-range estimator discussed in the
+  GROMACS correlation-function manual: the total lag window must be no more
+  than half the trajectory length, so every reported lag point is averaged
+  over the same origin range.
+- Time origins are specified by approximate spacing in ps
+  (`--origin-spacing-ps`) across that valid-origin range; if omitted, every
+  valid origin is used.
+- Lag points are specified by approximate spacing in ps (`--lag-spacing-ps`)
+  within the lag window; if omitted, every frame in the lag window is written.
 - For the continuous convention, presence at a given lag is computed via a
   cumulative product (`numpy.cumprod`) of the bonded/unbonded record from
   each time origin — continuity is reset independently at every origin, not
@@ -179,7 +211,6 @@ top of this. The dense layout is what keeps the inner loop simple and fast,
 and it is comfortable for the trajectory sizes this was written for, but it
 is the limiting factor on very long or very bond-rich runs. If you exceed
 available memory, the practical options are to subsample frames when
-generating the index (`gmx hbond -dt`), split the trajectory into windows
-and average the resulting ACFs, or narrow the triplet pool with
-`--population intra`/`inter`. Converting the occupancy record to a sparse
+generating the index (`gmx hbond -dt`) or split the trajectory into windows
+and average the resulting ACFs. Converting the occupancy record to a sparse
 representation would lift the ceiling but has not been needed so far.

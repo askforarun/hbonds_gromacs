@@ -7,11 +7,12 @@ __pycache__/
 venv/
 env/
 
-# Scratch ACF output from local runs. The one example output that is
-# intentionally tracked (example_output_intermittent.txt) is force-added.
-*_acf_*.txt
-hbond_acf_*.txt
-*_test.txt
+# ACF output from local runs, whatever --output is called. The example
+# output is the one .txt that is deliberately tracked, so un-ignore it
+# rather than trying to guess every name a user might write to.
+*.txt
+!example_output_intermittent.txt
+!requirements.txt
 
 # Editor / OS noise
 .vscode/

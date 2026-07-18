@@ -214,3 +214,7 @@ available memory, the practical options are to subsample frames when
 generating the index (`gmx hbond -dt`) or split the trajectory into windows
 and average the resulting ACFs. Converting the occupancy record to a sparse
 representation would lift the ceiling but has not been needed so far.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,20 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Scratch ACF output from local runs. The one example output that is
+# intentionally tracked (example_output_intermittent.txt) is force-added.
+*_acf_*.txt
+hbond_acf_*.txt
+*_test.txt
+
+# Editor / OS noise
+.vscode/
+.idea/
+*.swp
+.DS_Store

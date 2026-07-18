@@ -157,3 +157,29 @@ lag.
   cumulative product (`numpy.cumprod`) of the bonded/unbonded record from
   each time origin — continuity is reset independently at every origin, not
   chained from a single global start frame.
+
+## Memory
+
+The occupancy record is held as a dense boolean array of shape
+`(n_frames, n_triplets)`, one byte per element, even though the input is
+naturally sparse. Peak usage is therefore roughly:
+
+```
+memory ≈ n_frames × n_triplets bytes
+```
+
+| Frames | Triplets | Approx. array size |
+|---|---|---|
+| 12,501 | 4,280 | 0.05 GB |
+| 100,000 | 5,000 | 0.5 GB |
+| 100,000 | 50,000 | 5 GB |
+
+The continuous convention allocates a second array of the window size on
+top of this. The dense layout is what keeps the inner loop simple and fast,
+and it is comfortable for the trajectory sizes this was written for, but it
+is the limiting factor on very long or very bond-rich runs. If you exceed
+available memory, the practical options are to subsample frames when
+generating the index (`gmx hbond -dt`), split the trajectory into windows
+and average the resulting ACFs, or narrow the triplet pool with
+`--population intra`/`inter`. Converting the occupancy record to a sparse
+representation would lift the ceiling but has not been needed so far.

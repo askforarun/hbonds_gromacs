@@ -234,6 +234,23 @@ def compute_hbond_acf_from_frames(
         raise ValueError(f"bond_type must be 'intermittent' or 'continuous', got {bond_type!r}")
     if not frames:
         raise ValueError("No frames supplied for the ACF.")
+    if dt_ps <= 0:
+        raise ValueError(f"dt_ps must be positive, got {dt_ps!r}.")
+    if sample_time_ps <= 0:
+        raise ValueError(f"sample_time_ps must be positive, got {sample_time_ps!r}.")
+    if nruns < 1:
+        raise ValueError(f"nruns must be at least 1, got {nruns!r}.")
+    if nsamples < 1:
+        raise ValueError(f"nsamples must be at least 1, got {nsamples!r}.")
+
+    # A sample_time_ps shorter than half a frame rounds req_frames to zero,
+    # which would otherwise index past the end of the window further down.
+    if int(round(sample_time_ps / dt_ps)) < 1:
+        raise ValueError(
+            f"sample_time_ps ({sample_time_ps} ps) is shorter than one frame "
+            f"at dt_ps={dt_ps} ps, so no lag window can be sampled. Use a "
+            f"sample_time_ps of at least {dt_ps} ps."
+        )
 
     triplet_index = {triplet: index for index, triplet in enumerate(triplets)}
     n_frames = len(frames)
@@ -326,6 +343,22 @@ def write_hbond_acf_txt(
     Path(output_file).write_text("\n".join(lines) + "\n")
 
 
+def _positive_float(value: str) -> float:
+    """argparse type for a strictly positive float."""
+    parsed = float(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive number, got {value!r}")
+    return parsed
+
+
+def _positive_int(value: str) -> int:
+    """argparse type for a strictly positive int."""
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value!r}")
+    return parsed
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -340,7 +373,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dt-ps",
-        type=float,
+        type=_positive_float,
         required=True,
         help="Frame spacing in ps between consecutive gmx hbond -pf frames (the -dt value used).",
     )
@@ -372,14 +405,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--sample-time-ps",
-        type=float,
+        type=_positive_float,
         required=True,
         help="Maximum ACF lag time in ps.",
     )
-    parser.add_argument("--nruns", type=int, required=True, help="Number of time origins to average over.")
+    parser.add_argument("--nruns", type=_positive_int, required=True, help="Number of time origins to average over.")
     parser.add_argument(
         "--nsamples",
-        type=int,
+        type=_positive_int,
         required=True,
         help="Number of lag points sampled within each run's sample_time window.",
     )
@@ -394,25 +427,42 @@ def main() -> None:
     if args.population != "total" and args.gro is None:
         parser.error("--gro is required when --population is 'intra' or 'inter'.")
 
-    frames = parse_hbond_frames(args.hbond_index)
-    triplets = union_hbond_triplets(frames)
-
-    if args.population != "total":
-        atom_to_residue = load_atom_to_residue_map(args.gro)
-        intra_triplets, inter_triplets = split_hbond_triplets_by_locality(
-            triplets, atom_to_residue, residue_name=args.residue_name
+    # Caught here rather than by an argparse type, which sees only one
+    # argument at a time and so cannot compare the two.
+    if int(round(args.sample_time_ps / args.dt_ps)) < 1:
+        parser.error(
+            f"--sample-time-ps ({args.sample_time_ps} ps) is shorter than one "
+            f"frame at --dt-ps {args.dt_ps} ps, so no lag window can be "
+            f"sampled. Use at least {args.dt_ps} ps."
         )
-        triplets = intra_triplets if args.population == "intra" else inter_triplets
 
-    result = compute_hbond_acf_from_frames(
-        frames,
-        triplets=triplets,
-        dt_ps=args.dt_ps,
-        sample_time_ps=args.sample_time_ps,
-        nruns=args.nruns,
-        nsamples=args.nsamples,
-        bond_type=args.bond_type,
-    )
+    try:
+        frames = parse_hbond_frames(args.hbond_index)
+        triplets = union_hbond_triplets(frames)
+
+        if args.population != "total":
+            atom_to_residue = load_atom_to_residue_map(args.gro)
+            intra_triplets, inter_triplets = split_hbond_triplets_by_locality(
+                triplets, atom_to_residue, residue_name=args.residue_name
+            )
+            triplets = intra_triplets if args.population == "intra" else inter_triplets
+            if not triplets:
+                parser.error(
+                    f"No {args.population}molecular hydrogen bonds found for residue "
+                    f"'{args.residue_name}'. Check --residue-name against the GRO file."
+                )
+
+        result = compute_hbond_acf_from_frames(
+            frames,
+            triplets=triplets,
+            dt_ps=args.dt_ps,
+            sample_time_ps=args.sample_time_ps,
+            nruns=args.nruns,
+            nsamples=args.nsamples,
+            bond_type=args.bond_type,
+        )
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"error: {exc}") from exc
 
     write_hbond_acf_txt(
         args.output,

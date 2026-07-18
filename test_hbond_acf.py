@@ -256,6 +256,70 @@ def test_acf_on_a_hand_checked_toy_trajectory() -> None:
     np.testing.assert_allclose(continuous["acf"], [1.0, 0.5, 0.5])
 
 
+def _toy_frames() -> list[tuple[str, list[tuple[int, int, int]]]]:
+    return [("hbonds_PVA_frame_0", [(1, 2, 3)]), ("hbonds_PVA_frame_1", [(1, 2, 3)])]
+
+
+def test_compute_acf_rejects_nonpositive_windowing_parameters() -> None:
+    """Invalid windowing must raise ValueError, not ZeroDivisionError/IndexError.
+
+    These previously crashed with raw tracebacks: dt_ps=0 divided by zero,
+    nsamples=0 hit a modulo by zero, and a sample_time_ps under one frame
+    rounded req_frames to zero and then indexed past the window.
+    """
+    base = dict(
+        triplets=[(1, 2, 3)], dt_ps=0.008, sample_time_ps=0.016,
+        nruns=1, nsamples=1, bond_type="intermittent",
+    )
+    bad_cases = [
+        ("dt_ps", 0.0),
+        ("dt_ps", -0.008),
+        ("sample_time_ps", 0.0),
+        ("sample_time_ps", -1.0),
+        ("nruns", 0),
+        ("nsamples", 0),
+        # Positive, but under half a frame, so req_frames rounds to zero.
+        ("sample_time_ps", 0.001),
+    ]
+    for name, value in bad_cases:
+        kwargs = {**base, name: value}
+        try:
+            compute_hbond_acf_from_frames(_toy_frames(), **kwargs)
+        except ValueError:
+            pass
+        except Exception as exc:  # noqa: BLE001 - the point is to reject these
+            raise AssertionError(
+                f"{name}={value!r} raised {type(exc).__name__}, expected ValueError"
+            ) from exc
+        else:
+            raise AssertionError(f"{name}={value!r} was accepted, expected ValueError")
+
+
+def test_cli_rejects_invalid_windowing_without_traceback(tmp_path: Path) -> None:
+    """The CLI must exit with a message, never a traceback, on bad arguments."""
+    import subprocess
+    import sys
+
+    bad_argsets = [
+        ["--dt-ps", "0", "--sample-time-ps", "0.2", "--nruns", "10", "--nsamples", "20"],
+        ["--dt-ps", "-0.008", "--sample-time-ps", "0.2", "--nruns", "10", "--nsamples", "20"],
+        ["--dt-ps", "0.008", "--sample-time-ps", "0.2", "--nruns", "0", "--nsamples", "20"],
+        ["--dt-ps", "0.008", "--sample-time-ps", "0.2", "--nruns", "10", "--nsamples", "0"],
+        ["--dt-ps", "0.008", "--sample-time-ps", "0.001", "--nruns", "10", "--nsamples", "20"],
+    ]
+    for extra in bad_argsets:
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "hbond_acf.py"),
+             "--hbond-index", str(EXAMPLE_INDEX), "--bond-type", "intermittent",
+             "--output", str(tmp_path / "out.txt"), *extra],
+            capture_output=True, text=True,
+        )
+        combined = proc.stdout + proc.stderr
+        assert proc.returncode != 0, f"{extra} unexpectedly succeeded"
+        assert "Traceback" not in combined, f"{extra} produced a traceback:\n{combined}"
+        assert "error" in combined.lower(), f"{extra} gave no error message:\n{combined}"
+
+
 def test_write_hbond_acf_txt_rejects_length_mismatch(tmp_path: Path) -> None:
     try:
         write_hbond_acf_txt(

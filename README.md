@@ -101,10 +101,11 @@ short 50-frame example. `--origin-spacing-ps` and `--lag-spacing-ps` are both om
 they default to `--dt-ps = 0.008 ps`, using every valid origin and every lag
 frame.
 `--total-lag-window-ps 0.2` is deliberately chosen so that
-`req_frames = round(0.2 / 0.008) = 25`, which is exactly half of the
+`req_lag_steps = round(0.2 / 0.008) = 25`, which is exactly half of the
 50-frame example trajectory. That satisfies the equal-accuracy GROMACS
-estimator and leaves 26 valid time origins. A value like `0.208` would exceed
-half the trajectory and is rejected.)
+estimator, prints a final lag of exactly `0.2 ps`, and leaves 25 valid time
+origins. A value like `0.208` would exceed half the trajectory and is
+rejected.)
 
 ### Choosing the total lag window, origins, and lag spacing
 
@@ -127,7 +128,7 @@ In that situation:
 - use `--lag-spacing-ps` to request a coarser lag spacing directly in ps
 
 For example, with `--total-lag-window-ps 50` and `--lag-spacing-ps 0.2`, the ACF
-is written roughly every `0.2 ps` from `0` to just under `50 ps`.
+is written roughly every `0.2 ps` from `0` to exactly `50 ps`.
 
 ## Tests
 

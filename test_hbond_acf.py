@@ -63,16 +63,16 @@ def test_example_uses_multiple_time_origins() -> None:
     """The example parameters must exercise multi-origin averaging, not a single origin."""
     frames = parse_hbond_frames(EXAMPLE_INDEX)
     n_frames = len(frames)
-    req_frames = int(round(EXAMPLE_ARGS["sample_time_ps"] / EXAMPLE_ARGS["dt_ps"]))
+    req_lag_steps = int(round(EXAMPLE_ARGS["sample_time_ps"] / EXAMPLE_ARGS["dt_ps"]))
     starts = _select_time_origins(
-        np.arange(n_frames - req_frames + 1, dtype=int),
+        np.arange(n_frames - req_lag_steps, dtype=int),
         dt_ps=EXAMPLE_ARGS["dt_ps"],
         origin_spacing_ps=EXAMPLE_ARGS["dt_ps"],
     )
 
-    assert req_frames < n_frames
+    assert req_lag_steps < n_frames
     assert starts.size > 1
-    np.testing.assert_array_equal(starts, np.arange(26, dtype=int))
+    np.testing.assert_array_equal(starts, np.arange(25, dtype=int))
 
 
 def test_continuous_never_exceeds_intermittent() -> None:
@@ -238,7 +238,7 @@ def test_acf_on_a_hand_checked_toy_trajectory() -> None:
     Triplet A is bonded at every frame. Triplet B follows the pattern
     1, 1, 0, 1, 1, 0. With a three-frame lag window, the exact fixed-origin
     estimator uses four time origins (frames 0-3) for every lag. This gives
-    intermittent values 1, 6/7, 5/7 and continuous values 1, 6/7, 4/7.
+    intermittent values 1, 4/5, 4/5, 1 and continuous values 1, 4/5, 3/5, 3/5.
     """
     a, b = (1, 2, 3), (4, 5, 6)
     frames = [
@@ -256,9 +256,9 @@ def test_acf_on_a_hand_checked_toy_trajectory() -> None:
     intermittent = compute_hbond_acf_from_frames(frames, bond_type="intermittent", **kwargs)
     continuous = compute_hbond_acf_from_frames(frames, bond_type="continuous", **kwargs)
 
-    np.testing.assert_allclose(intermittent["time_ps"], [0.0, 1.0, 2.0])
-    np.testing.assert_allclose(intermittent["acf"], [1.0, 6.0 / 7.0, 5.0 / 7.0])
-    np.testing.assert_allclose(continuous["acf"], [1.0, 6.0 / 7.0, 4.0 / 7.0])
+    np.testing.assert_allclose(intermittent["time_ps"], [0.0, 1.0, 2.0, 3.0])
+    np.testing.assert_allclose(intermittent["acf"], [1.0, 4.0 / 5.0, 4.0 / 5.0, 1.0])
+    np.testing.assert_allclose(continuous["acf"], [1.0, 4.0 / 5.0, 3.0 / 5.0, 3.0 / 5.0])
 
 
 def _toy_frames() -> list[tuple[str, list[tuple[int, int, int]]]]:
@@ -282,7 +282,7 @@ def test_compute_acf_rejects_nonpositive_windowing_parameters() -> None:
         ("origin_spacing_ps", -0.008),
         ("lag_spacing_ps", 0.0),
         ("lag_spacing_ps", -0.008),
-        # Positive, but under half a frame, so req_frames rounds to zero.
+        # Positive, but under half a frame, so req_lag_steps rounds to zero.
         ("sample_time_ps", 0.001),
     ]
     for name, value in bad_cases:
@@ -319,8 +319,8 @@ def test_compute_acf_accepts_time_based_sampling_controls() -> None:
         bond_type="intermittent",
     )
 
-    np.testing.assert_allclose(intermittent["time_ps"], [0.0, 1.0])
-    np.testing.assert_allclose(intermittent["acf"], [1.0, 3.0 / 5.0])
+    np.testing.assert_allclose(intermittent["time_ps"], [0.0, 1.0, 2.0])
+    np.testing.assert_allclose(intermittent["acf"], [1.0, 2.0 / 3.0, 1.0])
 
 
 def test_compute_acf_defaults_lag_spacing_to_dt_ps() -> None:
@@ -404,12 +404,12 @@ def test_compute_acf_rejects_lag_window_longer_than_half_trajectory() -> None:
 
 
 def test_time_based_sampling_helpers_cover_last_origin_and_last_lag() -> None:
-    eligible_origins = np.arange(26, dtype=int)
+    eligible_origins = np.arange(25, dtype=int)
     starts = _select_time_origins(eligible_origins, dt_ps=0.008, origin_spacing_ps=0.056)
     lag_steps = _select_lag_steps(25, dt_ps=0.008, lag_spacing_ps=0.056)
 
-    np.testing.assert_array_equal(starts, [0, 7, 14, 21, 25])
-    np.testing.assert_array_equal(lag_steps, [0, 7, 14, 21, 24])
+    np.testing.assert_array_equal(starts, [0, 7, 14, 21, 24])
+    np.testing.assert_array_equal(lag_steps, [0, 7, 14, 21, 25])
 
 
 def test_cli_rejects_invalid_windowing_without_traceback(tmp_path: Path) -> None:

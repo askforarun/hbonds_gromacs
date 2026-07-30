@@ -170,7 +170,7 @@ def _select_time_origins(
 
 
 def _select_lag_steps(
-    req_frames: int,
+    req_lag_steps: int,
     *,
     dt_ps: float,
     lag_spacing_ps: float,
@@ -178,17 +178,17 @@ def _select_lag_steps(
     """Return lag steps in frames to sample within each run.
 
     ``lag_spacing_ps`` is rounded to the nearest whole frame and clamped to a
-    minimum of one frame. The final in-window frame is appended if needed so
-    the requested lag window is covered to its endpoint.
+    minimum of one frame. The final requested lag step is appended if needed
+    so the requested lag window is covered to its endpoint.
     """
     if lag_spacing_ps <= 0:
         raise ValueError(f"lag_spacing_ps must be positive, got {lag_spacing_ps!r}.")
     spacing_frames = max(1, int(round(lag_spacing_ps / dt_ps)))
-    lag_steps = np.arange(0, req_frames, spacing_frames, dtype=int)
+    lag_steps = np.arange(0, req_lag_steps + 1, spacing_frames, dtype=int)
     if lag_steps.size == 0:
         lag_steps = np.array([0], dtype=int)
-    elif lag_steps[-1] != req_frames - 1:
-        lag_steps = np.concatenate([lag_steps, np.array([req_frames - 1], dtype=int)])
+    elif lag_steps[-1] != req_lag_steps:
+        lag_steps = np.concatenate([lag_steps, np.array([req_lag_steps], dtype=int)])
     return lag_steps
 
 
@@ -217,11 +217,12 @@ def compute_hbond_acf_from_frames(
     counts as present if it has remained bonded at every frame from the time
     origin up to that lag).
 
-    ``req_frames = round(sample_time_ps / dt_ps)`` sets the maximum lag window
-    in frames. Following the fixed-origin-range estimator described in the
-    GROMACS manual, this implementation requires ``req_frames <= N/2`` so all
-    reported lag points are averaged over the same origin range with equal
-    statistical weight.
+    ``req_lag_steps = round(sample_time_ps / dt_ps)`` sets the maximum lag in
+    frame steps, inclusive of the requested endpoint. Following the
+    fixed-origin-range estimator described in the GROMACS manual, this
+    implementation requires ``2 * req_lag_steps <= N`` so all reported lag
+    points are averaged over the same origin range with equal statistical
+    weight.
 
     Time origins are sampled approximately every ``origin_spacing_ps`` ps and
     lag points are sampled approximately every ``lag_spacing_ps`` ps. Both are
@@ -252,7 +253,7 @@ def compute_hbond_acf_from_frames(
     if lag_spacing_ps <= 0:
         raise ValueError(f"lag_spacing_ps must be positive, got {lag_spacing_ps!r}.")
 
-    # A sample_time_ps shorter than half a frame rounds req_frames to zero,
+    # A sample_time_ps shorter than half a frame rounds req_lag_steps to zero,
     # which would otherwise index past the end of the window further down.
     if int(round(sample_time_ps / dt_ps)) < 1:
         raise ValueError(
@@ -272,8 +273,8 @@ def compute_hbond_acf_from_frames(
             if column is not None:
                 bonded[frame_index, column] = True
 
-    req_frames = int(round(sample_time_ps / dt_ps))
-    if 2 * req_frames > n_frames:
+    req_lag_steps = int(round(sample_time_ps / dt_ps))
+    if 2 * req_lag_steps > n_frames:
         total_trajectory_ps = n_frames * dt_ps
         max_equal_accuracy_ps = (n_frames // 2) * dt_ps
         raise ValueError(
@@ -283,7 +284,7 @@ def compute_hbond_acf_from_frames(
             f"{total_trajectory_ps:.8g} ps trajectory; use at most "
             f"{max_equal_accuracy_ps:.8g} ps."
         )
-    max_start = n_frames - req_frames
+    max_start = n_frames - req_lag_steps - 1
     if max_start < 0:
         max_start = 0
 
@@ -294,9 +295,11 @@ def compute_hbond_acf_from_frames(
     starts = _select_time_origins(
         eligible_origins, dt_ps=dt_ps, origin_spacing_ps=origin_spacing_ps
     )
-    stops = starts + req_frames
+    stops = starts + req_lag_steps + 1
 
-    lag_steps = _select_lag_steps(req_frames, dt_ps=dt_ps, lag_spacing_ps=lag_spacing_ps)
+    lag_steps = _select_lag_steps(
+        req_lag_steps, dt_ps=dt_ps, lag_spacing_ps=lag_spacing_ps
+    )
     sums = np.zeros(len(lag_steps), dtype=float)
     counts = np.zeros(len(lag_steps), dtype=float)
 

@@ -48,6 +48,7 @@ sampled lag.
 from __future__ import annotations
 
 import argparse
+import csv
 import re
 from pathlib import Path
 
@@ -142,6 +143,109 @@ def union_hbond_triplets(
     for _label, triplets in frames:
         seen.update(triplets)
     return sorted(seen)
+
+
+def calculate_triplet_occupancies(
+    frames: list[tuple[str, list[tuple[int, int, int]]]],
+    *,
+    triplets: list[tuple[int, int, int]] | None = None,
+) -> dict[str, object]:
+    """Calculate per-triplet occupancy and the intermittent uncorrelated baseline.
+
+    For each triplet, ``p_i`` is its fraction of bonded frames in the analysis
+    window. The baseline is ``mean(p_i**2) / mean(p_i)`` over the fixed pool of
+    triplets observed in that window.
+    """
+    if not frames:
+        raise ValueError("No frames supplied for occupancy calculation.")
+    if triplets is None:
+        triplets = union_hbond_triplets(frames)
+    if not triplets:
+        raise ValueError("No hydrogen-bond triplets found for occupancy calculation.")
+
+    counts = {triplet: 0 for triplet in triplets}
+    for _label, frame_triplets in frames:
+        for triplet in set(frame_triplets):
+            if triplet in counts:
+                counts[triplet] += 1
+
+    occupancies = {
+        triplet: count / len(frames) for triplet, count in counts.items()
+    }
+    values = np.asarray(list(occupancies.values()), dtype=float)
+    mean_p = float(np.mean(values))
+    mean_p2 = float(np.mean(values**2))
+    if mean_p <= 0.0:
+        raise ValueError("Mean triplet occupancy is zero; cannot calculate baseline.")
+    return {
+        "counts": counts,
+        "occupancies": occupancies,
+        "mean_p": mean_p,
+        "mean_p2": mean_p2,
+        "C_uncorr": mean_p2 / mean_p,
+    }
+
+
+def write_occupancy_baseline_tsv(
+    output_file: str | Path,
+    *,
+    n_frames: int,
+    n_triplets: int,
+    sample_time_ps: float,
+    measured_lag_ps: float,
+    mean_p: float,
+    mean_p2: float,
+    c_uncorr: float,
+    c_int: float,
+) -> None:
+    """Write the occupancy-derived baseline and endpoint comparison as TSV."""
+    path = Path(output_file)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fields = (
+        "n_frames", "n_triplets", "sample_time_ps", "measured_lag_ps",
+        "mean_p_i", "mean_p_i_squared", "C_uncorr", "C_int_at_endpoint",
+        "excess_at_endpoint",
+    )
+    row = {
+        "n_frames": n_frames,
+        "n_triplets": n_triplets,
+        "sample_time_ps": f"{sample_time_ps:.12g}",
+        "measured_lag_ps": f"{measured_lag_ps:.12g}",
+        "mean_p_i": f"{mean_p:.12g}",
+        "mean_p_i_squared": f"{mean_p2:.12g}",
+        "C_uncorr": f"{c_uncorr:.12g}",
+        "C_int_at_endpoint": f"{c_int:.12g}",
+        "excess_at_endpoint": f"{c_int - c_uncorr:.12g}",
+    }
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields, delimiter="\t")
+        writer.writeheader()
+        writer.writerow(row)
+
+
+def write_triplet_occupancies_tsv(
+    output_file: str | Path,
+    occupancy_data: dict[str, object],
+) -> None:
+    """Write the observed triplet pool and per-triplet frame occupancies."""
+    path = Path(output_file)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fields = (
+        "donor_atom", "hydrogen_atom", "acceptor_atom", "frames_present", "p_i"
+    )
+    counts = occupancy_data["counts"]
+    occupancies = occupancy_data["occupancies"]
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields, delimiter="\t")
+        writer.writeheader()
+        for triplet in sorted(counts):
+            writer.writerow({
+                "donor_atom": triplet[0],
+                "hydrogen_atom": triplet[1],
+                "acceptor_atom": triplet[2],
+                "frames_present": counts[triplet],
+                "p_i": f"{occupancies[triplet]:.12g}",
+            })
 
 
 def _select_time_origins(
@@ -321,6 +425,11 @@ def compute_hbond_acf_from_frames(
             sums[lag_index] += values.sum()
             counts[lag_index] += values.size
 
+    if not np.any(counts):
+        raise ValueError(
+            "No eligible time origins contain a bonded triplet; cannot calculate the ACF."
+        )
+
     with np.errstate(invalid="ignore"):
         acf = np.where(counts > 0, sums / counts, np.nan)
     time_ps = lag_steps.astype(float) * dt_ps
@@ -410,6 +519,20 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--output", required=True, help="Output text file for the raw ACF.")
+    parser.add_argument(
+        "--occupancy-baseline-output",
+        help=(
+            "Optional TSV summary of the intermittent uncorrelated occupancy "
+            "baseline, measured endpoint, and excess above baseline."
+        ),
+    )
+    parser.add_argument(
+        "--triplet-occupancy-output",
+        help=(
+            "Optional TSV of each observed triplet's bonded-frame count and "
+            "occupancy; requires --occupancy-baseline-output."
+        ),
+    )
     return parser
 
 
@@ -425,6 +548,14 @@ def main() -> None:
             f"one frame at --dt-ps {args.dt_ps} ps, so no lag window can be "
             f"sampled. Use at least {args.dt_ps} ps."
         )
+    if args.triplet_occupancy_output and not args.occupancy_baseline_output:
+        parser.error(
+            "--triplet-occupancy-output requires --occupancy-baseline-output."
+        )
+    if args.occupancy_baseline_output and args.bond_type != "intermittent":
+        parser.error(
+            "--occupancy-baseline-output is defined for the intermittent ACF only."
+        )
 
     try:
         frames = parse_hbond_frames(args.hbond_index)
@@ -439,6 +570,25 @@ def main() -> None:
             lag_spacing_ps=args.lag_spacing_ps,
             bond_type=args.bond_type,
         )
+        if args.occupancy_baseline_output:
+            occupancy_data = calculate_triplet_occupancies(frames, triplets=triplets)
+            measured_lag_ps = float(result["time_ps"][-1])
+            c_int = float(result["acf"][-1])
+            write_occupancy_baseline_tsv(
+                args.occupancy_baseline_output,
+                n_frames=len(frames),
+                n_triplets=len(triplets),
+                sample_time_ps=args.sample_time_ps,
+                measured_lag_ps=measured_lag_ps,
+                mean_p=occupancy_data["mean_p"],
+                mean_p2=occupancy_data["mean_p2"],
+                c_uncorr=occupancy_data["C_uncorr"],
+                c_int=c_int,
+            )
+            if args.triplet_occupancy_output:
+                write_triplet_occupancies_tsv(
+                    args.triplet_occupancy_output, occupancy_data
+                )
     except (OSError, ValueError) as exc:
         raise SystemExit(f"error: {exc}") from exc
 

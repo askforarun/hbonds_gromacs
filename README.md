@@ -62,6 +62,8 @@ pip install -r requirements.txt
 | `--origin-spacing-ps` | no (default `dt_ps`) | Time-origin spacing (ps) |
 | `--lag-spacing-ps` | no (default `dt_ps`) | Lag spacing (ps) |
 | `--output` | yes | Output text file for the raw ACF |
+| `--occupancy-baseline-output` | no | Optional TSV with the intermittent uncorrelated baseline and endpoint comparison |
+| `--triplet-occupancy-output` | no | Optional per-triplet occupancy TSV; requires `--occupancy-baseline-output` |
 
 ### Sampling controls
 
@@ -78,6 +80,53 @@ By default, the script follows the fixed-origin-range estimator described in
 the GROMACS correlation-function reference: every valid time origin and every
 lag frame are used, and the total lag window must be no more than half the
 trajectory length.
+
+### Occupancy-derived intermittent baseline
+
+The intermittent ACF pools its numerator and denominator over all eligible
+triplet/time-origin pairs: at each lag, the total number of pairs bonded at
+both `t_0` and `t_0 + t` is divided by the total number bonded at `t_0`. It is
+not an equal-weight average of separately normalized per-origin fractions.
+Under statistical independence of the two times, the corresponding reference
+is obtained from each observed triplet's occupancy over all frames in the
+supplied index file (the analysis interval), `p_i = N_i / N_frames`, where
+`N_i` is the number of frames in which it is bonded:
+
+```
+C_uncorr = <p_i**2>_i / <p_i>_i
+```
+
+The averages are unweighted arithmetic means over the observed triplet pool.
+`C_uncorr` is one scalar for the chosen analysis interval, not a time-dependent
+ACF; the excess at a finite lag need not be zero unless the dynamics have
+decorrelated by that lag. The endpoint excess `C_int(t_end) - C_uncorr` reports
+the measured intermittent ACF's difference from the independent-state
+reference at the final sampled lag. This reference is defined for the
+intermittent convention only and does not apply to the continuous ACF.
+
+To write the baseline summary and a per-triplet occupancy table alongside the
+usual ACF, add these options to an intermittent run:
+
+```
+python hbond_acf.py \
+    --hbond-index hbond_frames.ndx \
+    --dt-ps 0.008 \
+    --bond-type intermittent \
+    --total-lag-window-ps 50 \
+    --output hbond_acf_intermittent.txt \
+    --occupancy-baseline-output hbond_occupancy_baseline.tsv \
+    --triplet-occupancy-output hbond_triplet_occupancies.tsv
+```
+
+The summary TSV contains one row with the frame and triplet counts, mean `p_i`,
+mean `p_i**2`, `C_uncorr`, the ACF at the final sampled lag, and the excess
+above baseline. `measured_lag_ps` records the actual endpoint after rounding
+the requested lag window to a whole frame. The optional per-triplet TSV lists
+donor, hydrogen, acceptor atom indices, bonded-frame count, and `p_i`. Triplet
+atom indices follow the indexing convention used in the input `-pf` index.
+The existing two-column ACF output is unchanged. Requesting the occupancy
+baseline with `--bond-type continuous` is rejected, as is requesting the
+per-triplet table without the summary output.
 
 ## Example
 
@@ -106,6 +155,10 @@ frame.
 estimator, prints a final lag of exactly `0.2 ps`, and leaves 25 valid time
 origins. A value like `0.208` would exceed half the trajectory and is
 rejected.)
+
+The same example can also generate the intermittent occupancy baseline by
+adding `--occupancy-baseline-output baseline.tsv`. To inspect individual
+occupancies as well, add `--triplet-occupancy-output triplets.tsv`.
 
 ### Choosing the total lag window, origins, and lag spacing
 
@@ -137,7 +190,7 @@ python test_hbond_acf.py     # no dependencies beyond NumPy
 pytest                       # if pytest is installed
 ```
 
-Twenty-two tests covering:
+Twenty-six tests covering:
 
 - **Regression**: the shipped `example_output_intermittent.txt` is
   reproduced byte for byte, so any unintended change to the numerics fails
@@ -154,9 +207,12 @@ Twenty-two tests covering:
   non-increasing.
 - **Hand-checked numerics**: a six-frame, two-triplet toy trajectory whose
   ACF is derived by hand in the test docstring.
+- **Occupancy baseline**: a hand-calculated `C_uncorr` example, command-line
+  output validation against the measured ACF endpoint, and rejection of a
+  baseline request for the continuous convention.
 - **Parsing and error handling**: including ragged sections, index files with
   no `-pf` output, duplicate frame numbers, frame-order normalization, and
-  invalid windowing choices.
+  invalid windowing choices, including windows with no bonded eligible origins.
 
 ## Output format
 
@@ -190,6 +246,13 @@ lag.
   cumulative product (`numpy.cumprod`) of the bonded/unbonded record from
   each time origin — continuity is reset independently at every origin, not
   chained from a single global start frame.
+- The occupancy-derived intermittent baseline uses the same observed triplet
+  pool as the ACF and counts each triplet at most once per frame. Its value
+  depends on the analysis interval and is a scalar expected independent-state
+  reference, not the ACF of an independently generated trajectory.
+- The ACF pools pair counts across all valid time origins before division;
+  it does not calculate and equally average a normalized ACF separately at
+  each origin.
 
 ## Memory
 

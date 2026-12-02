@@ -10,6 +10,9 @@ sampling, and estimator behavior beyond the shipped example.
 
 from __future__ import annotations
 
+import csv
+import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -18,6 +21,7 @@ import numpy as np
 from hbond_acf import (
     _select_lag_steps,
     _select_time_origins,
+    calculate_triplet_occupancies,
     compute_hbond_acf_from_frames,
     parse_hbond_frames,
     union_hbond_triplets,
@@ -57,6 +61,112 @@ def test_example_output_is_reproduced_exactly(tmp_path: Path) -> None:
         title="hydrogen-bond intermittent existence ACF",
     )
     assert produced.read_text() == EXAMPLE_OUTPUT.read_text()
+
+
+def test_triplet_occupancies_give_hand_checked_uncorrelated_baseline() -> None:
+    a, b = (1, 2, 3), (4, 5, 6)
+    frames = [
+        ("frame_0", [a]),
+        ("frame_1", [a, b, b]),
+    ]
+
+    occupancy = calculate_triplet_occupancies(frames)
+
+    assert occupancy["counts"] == {a: 2, b: 1}
+    assert occupancy["occupancies"] == {a: 1.0, b: 0.5}
+    assert occupancy["mean_p"] == 0.75
+    assert occupancy["mean_p2"] == 0.625
+    assert occupancy["C_uncorr"] == 5.0 / 6.0
+
+
+def test_cli_writes_occupancy_baseline_and_triplet_table(tmp_path: Path) -> None:
+    acf_path = tmp_path / "acf.txt"
+    baseline_path = tmp_path / "baseline.tsv"
+    triplets_path = tmp_path / "triplets.tsv"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "hbond_acf.py"),
+            "--hbond-index", str(EXAMPLE_INDEX),
+            "--dt-ps", "0.008",
+            "--bond-type", "intermittent",
+            "--total-lag-window-ps", "0.2",
+            "--output", str(acf_path),
+            "--occupancy-baseline-output", str(baseline_path),
+            "--triplet-occupancy-output", str(triplets_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    with baseline_path.open(newline="") as handle:
+        summary = next(csv.DictReader(handle, delimiter="\t"))
+    frames = parse_hbond_frames(EXAMPLE_INDEX)
+    occupancy = calculate_triplet_occupancies(frames)
+    acf = np.loadtxt(acf_path, comments="#")
+    assert int(summary["n_frames"]) == len(frames)
+    assert int(summary["n_triplets"]) == len(occupancy["occupancies"])
+    assert np.isclose(float(summary["C_uncorr"]), occupancy["C_uncorr"])
+    assert np.isclose(float(summary["C_int_at_endpoint"]), acf[-1, 1])
+    assert np.isclose(
+        float(summary["excess_at_endpoint"]),
+        acf[-1, 1] - occupancy["C_uncorr"],
+    )
+    with triplets_path.open(newline="") as handle:
+        rows = list(csv.DictReader(handle, delimiter="\t"))
+    assert len(rows) == len(occupancy["occupancies"])
+
+
+def test_cli_rejects_occupancy_baseline_for_continuous_acf(tmp_path: Path) -> None:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "hbond_acf.py"),
+            "--hbond-index", str(EXAMPLE_INDEX),
+            "--dt-ps", "0.008",
+            "--bond-type", "continuous",
+            "--total-lag-window-ps", "0.2",
+            "--output", str(tmp_path / "acf.txt"),
+            "--occupancy-baseline-output", str(tmp_path / "baseline.tsv"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    assert proc.returncode != 0
+    assert "intermittent ACF only" in (proc.stdout + proc.stderr)
+
+
+def test_cli_reports_empty_acf_cleanly_with_baseline_requested(tmp_path: Path) -> None:
+    index_path = tmp_path / "last_frame_only.ndx"
+    sections = []
+    for frame in range(10):
+        section = f"[ hbonds_PVA_frame_{frame} ]"
+        atoms = "1 2 3" if frame == 9 else ""
+        sections.append(f"{section}\n{atoms}")
+    index_path.write_text("\n".join(sections))
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "hbond_acf.py"),
+            "--hbond-index", str(index_path),
+            "--dt-ps", "1",
+            "--bond-type", "intermittent",
+            "--total-lag-window-ps", "5",
+            "--output", str(tmp_path / "acf.txt"),
+            "--occupancy-baseline-output", str(tmp_path / "baseline.tsv"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode != 0
+    assert "No eligible time origins contain a bonded triplet" in combined
+    assert "Traceback" not in combined
+    assert not (tmp_path / "baseline.tsv").exists()
 
 
 def test_example_uses_multiple_time_origins() -> None:
